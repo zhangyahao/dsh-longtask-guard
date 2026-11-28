@@ -7,7 +7,7 @@ DeepSeek Harness 的长任务护栏插件：**把臃肿的会话历史外化到�
 这个插件针对这两点：
 
 - **上下文外化**：请求发出前检查消息总量，超阈值就把早期超长消息正文收缩成一行索引，原文归档到项目 `.dsh-task/archive/`；
-- **空正文救援**：监听会话事件，正文为空、分析全在 reasoning 的回合，自动落盘到 `.dsh-task/reasoning/`，并在回合结束时补一条可见的摘录消息。
+- **空正文救援**：监听会话事件，正文为空、分析全在 reasoning 的回合，自动落盘到 `.dsh-task/reasoning/`，并在**下一次请求**（`agent/pre-step`）里把摘录作为上下文消息注入，让模型接着那份分析往下走。
 
 ## 为什么需要它
 
@@ -48,8 +48,8 @@ config:
   minReasoningChars: 400        # reasoning 至少这么长才救援
   minTextChars: 20              # 正文短于这个长度视为「空正文」
   reasoningDir: .dsh-task/reasoning
-  appendSummary: true           # 救援时是否往会话里补一条可见消息
-  summaryExcerptChars: 2400     # 补发消息里摘录的长度上限
+  injectNextStep: true          # 救援时是否把摘录注入下一轮请求
+  summaryExcerptChars: 800      # 注入消息里摘录的长度上限
 ```
 
 配置与统计持久化在 `$DSH_HOME/data/longtask-guard.json`，重启后保留。
@@ -78,20 +78,20 @@ config:
 
 ### 救援
 
-- 判定：一条 assistant 消息的 `reasoning` 长度 ≥ `minReasoningChars`，且正文 `text` 长度 < `minTextChars`。
-- 动作：回合结束时（`turn/end`）把 reasoning 写进 `.dsh-task/reasoning/turn-<回合>-<时间>.md`，再用 `session.append` 补一条可见消息：
+- 判定：按**整轮**累计——该回合所有步的正文 `text` 合计 < `minTextChars`，且 reasoning 合计 ≥ `minReasoningChars`。多步回合里中间步正文空、末步写了正文属正常情况，不救援。
+- 动作：把 reasoning 尾部写进 `.dsh-task/reasoning/turn-<回合>-<时间>.md`，并登记一条待注入记录（随状态文件持久化，重启不丢，最多保留 5 个会话）。下一次 `agent/pre-step` 时把摘录拼成一条 `longtask-guard` 来源的 user 消息追加进请求消息数组，注入一次即消费：
 
   ```
-  ⚠️ 上一轮正文为空，分析只写在了 reasoning 里（共 15382 字符），已归档到：
-  D:\...\.dsh-task\reasoning\turn-165-2026-11-10T11-10-01.md
+  [longtask-guard] 上一轮（t165）你只输出了 reasoning，正文为空。分析已归档：
+  .dsh-task/reasoning/turn-165-2026-11-10T11-10-01.md
 
-  —— 以下是这段分析的原文摘录 ——
+  —— 以下是这段分析的摘录 ——
   ……
 
-  （完整内容读上面那个文件；直接回复「继续」即可从这份分析接着往下走。）
+  （完整内容读上面那个文件；直接从这份分析接着往下走。）
   ```
 
-- 补发用的是宿主接受的消息结构（`message` + compact `stream`），失败会静默跳过、只保留归档。
+- **为什么不在回合结束时补一条消息**：v4 会话格式里 `assistant/message` 属 surface 事件，只能落在当前打开的 turn/step 内；`turn/end` 之后追加会让会话加载失败（`does not match an open turn and step`），整条会话从列表里消失。而 turn 内也没有异步窗口——宿主在没有 tool-call 时同步返回、同步写 `step/end`，`setImmediate` 抢不到位置。因此补发路线整体废弃，唯一合法的补充通道是 `agent/pre-step`。
 
 ## 与上下文压缩插件的关系
 
@@ -106,9 +106,9 @@ config:
 
 - 上游的「退化回合中止」是过程逻辑，没有配置开关；本插件只能降低触发概率并在发生后把内容找回来，不能保证一定不发生。
 - 外化会改变历史消息正文，**动过的那一轮上游 prompt 缓存会失效**，这是有意的取舍。
-- 救援补发的消息在界面上是一条普通 assistant 消息，会进入历史；不需要时把 `appendSummary` 设为 false。
+- 救援摘录只出现在**发给模型的请求**里（一条 `longtask-guard` 来源的 user 消息），不会成为会话记录里的气泡——原文始终在 `.dsh-task/reasoning/` 下，用 `longtask_reasoning` 读回。不需要注入时把 `injectNextStep` 设为 false。
 - 只处理消息正文；图片等非文本块原样保留。
-- 救援依赖 `session/event` 与 `session.append` 两个宿主能力；宿主版本不提供时，只有外化生效。
+- 救援依赖 `session/event` 与 `agent/pre-step` 两个宿主能力；宿主不提供 `agent/pre-step` 时只有外化生效，归档照旧。
 
 ## License
 
