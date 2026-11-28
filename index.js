@@ -470,6 +470,10 @@ export function apply(ctx, config = {}) {
     if (type !== 'turn/end') return;
     const items = pendingFor(session).splice(0, pendingBySession.get(sessionIdOf(session)).length);
     if (items.length === 0) return;
+    // 只有「整轮都没有可见正文」才是真正的退化回合。模型直接发 tool-call 的 step
+    // 本来正文就为空，会被上面按 step 收进来，但整轮是有正常输出的——归档它们是噪音。
+    const visible = items.reduce((sum, it) => sum + it.text.trim().length, 0);
+    if (visible >= state.minTextChars) return;
     void rescue(session, items);
   }
 
@@ -521,16 +525,27 @@ export function apply(ctx, config = {}) {
       ``,
       `（完整内容读上面那个文件；如果你要的是正文结论，直接回复「继续」即可从这份分析接着往下走。）`,
     ].join('\n');
+    // 本函数由 session/event 监听器同步调用，此刻正处于宿主 turn/end 那次 append 的
+    // publication 区间（SessionEntry.appending === true）。同步再 append 会命中
+    // dsh-session publicationEntry() 的 reenter 检查并抛
+    // 'session append cannot reenter while another append is being published'。
+    // 推迟一个宏任务，让 commit() 的 finally 先复位 appending。
+    await new Promise((resolve) => setImmediate(resolve));
     try {
-      if (session && typeof session.append === 'function') {
-        const payload = buildAppendPayload(note);
-        const turn = Number.isFinite(items[0].turn) ? items[0].turn : 0;
-        const step = Number.isFinite(items[0].step) ? items[0].step : 1;
-        await session.append('assistant/message', { turn, step, ...payload }, { surfaceOp: 'append' });
-      }
-    } catch {
-      /* 补发失败不影响归档 */
+      if (!session || typeof session.append !== 'function') throw new Error('session.append 不可用');
+      const payload = buildAppendPayload(note);
+      const turn = Number.isFinite(items[0].turn) ? items[0].turn : 0;
+      const step = Number.isFinite(items[0].step) ? items[0].step : 1;
+      session.append('assistant/message', { turn, step, ...payload }, { surfaceOp: 'append' });
+      state.stats.lastRescue = { ...state.stats.lastRescue, appended: true };
+    } catch (error) {
+      state.stats.lastRescue = {
+        ...state.stats.lastRescue,
+        appended: false,
+        appendError: String((error && error.message) || error),
+      };
     }
+    saveState(state);
   }
 
   try {
@@ -578,7 +593,17 @@ export function apply(ctx, config = {}) {
         );
       }
       if (state.stats.lastRescue) {
-        lines.push(`最近一次救援：${state.stats.lastRescue.at} 回合 ${state.stats.lastRescue.turns} 个，${state.stats.lastRescue.chars} 字符`, `救援文件：${state.stats.lastRescue.file}`);
+        const rescueState =
+          state.stats.lastRescue.appended === true
+            ? '成功'
+            : state.stats.lastRescue.appendError
+              ? `失败（${state.stats.lastRescue.appendError}）`
+              : '未记录（旧版本）';
+        lines.push(
+          `最近一次救援：${state.stats.lastRescue.at} 回合 ${state.stats.lastRescue.turns} 个，${state.stats.lastRescue.chars} 字符`,
+          `救援文件：${state.stats.lastRescue.file}`,
+          `补发状态：${rescueState}`,
+        );
       }
       return ok(lines.join('\n'));
     },
