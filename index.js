@@ -5,8 +5,16 @@
  * 1) 上下文外化：会话消息总量超阈值时，在 agent/pre-step 把早期超长消息正文
  *    收缩成一行索引，原文归档到项目 `.dsh-task/archive/`。
  * 2) 退化兜底：监听 session/event，assistant 消息里「正文为空、分析全在
- *    reasoning」的回合会把 reasoning 落盘，并在 turn 结束时补发一条可见的
- *    摘要消息，避免「打断后内容看不见 / 以为丢了」。
+ *    reasoning」的回合把 reasoning 落盘，并登记一条「待注入摘要」。下一次
+ *    agent/pre-step 时把摘要作为上下文消息注入请求，让模型接着那份分析往下走。
+ *
+ *    为什么不在 turn 结束后补发一条 assistant 消息：assistant/message 是 surface
+ *    事件，dsh-session 的 requireStep() 只认当前打开的 turn/step，turn/end 之后
+ *    补发会抛「does not match an open turn and step」，整个会话随后加载失败
+ *    （2026-11-28 已实测写坏三个会话）。而 turn 内又没有可用的异步窗口：
+ *    dsh-agent-loop 在无 tool-call 时同步 return，finally 里同步写 step/end，
+ *    且 dsh-session 的 append 在 publication 期间 reenter 会直接抛错。
+ *    结论：插件唯一合法的「补充」通道是 agent/pre-step 改写请求消息数组。
  */
 
 import fs from 'node:fs';
@@ -14,6 +22,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export const name = 'longtask-guard';
+// 只监听 agent/pre-step 事件，不调用 agents 服务，所以不必声明 inject: ['agents']；
+// 声明了反而会等一个用不到的服务，拖慢插件加载。
 export const inject = ['tools'];
 
 const DEFAULTS = {
@@ -30,7 +40,11 @@ const DEFAULTS = {
   minTextChars: 20,
   reasoningDir: '.dsh-task/reasoning',
   appendSummary: true,
-  summaryExcerptChars: 2400,
+  // appendSummary 是新名字 injectNextStep 的旧开关：开启时在下一轮 pre-step
+  // 把摘要注入请求，不再往会话里追加事件。
+  injectNextStep: true,
+  // 补发消息会进入对话历史，摘录太长会污染下一轮上下文；800 字符够看出在讲什么。
+  summaryExcerptChars: 800,
 };
 
 const MARK = '[ctx-externalized]';
@@ -65,6 +79,9 @@ function loadState(config = {}) {
     ...DEFAULTS,
     stats: { runs: 0, shrunkMessages: 0, savedChars: 0, last: null, rescued: 0, lastRescue: null },
     lastArchiveAt: 0,
+    // 待注入摘要：sessionId → { turn, file, text, chars, at }。
+    // 随状态文件持久化，进程重启后下一次 pre-step 仍能把内容补进请求。
+    pendingInject: {},
   };
   for (const key of Object.keys(DEFAULTS)) {
     if (config[key] !== undefined) state[key] = config[key];
@@ -90,6 +107,9 @@ function loadState(config = {}) {
       }
     }
     if (typeof saved.lastArchiveAt === 'number' && !polluted) state.lastArchiveAt = saved.lastArchiveAt;
+    if (saved.pendingInject && typeof saved.pendingInject === 'object' && !Array.isArray(saved.pendingInject)) {
+      state.pendingInject = saved.pendingInject;
+    }
   }
   return state;
 }
@@ -362,24 +382,6 @@ function escapeSummary(text) {
   return String(text || '').trim();
 }
 
-/** 构造一条可见的 assistant 消息 + 宿主持久化需要的 compact stream。 */
-function buildAppendPayload(text) {
-  const now = Date.now();
-  const chunks = [
-    { type: 'block-start', index: 0, blockType: 'text' },
-    { type: 'text-delta', index: 0, text },
-    { type: 'block-end', index: 0, block: { type: 'text', text } },
-    { type: 'finish', reason: 'stop' },
-  ].map((chunk, i) => ({ type: 'chunk', time: now + i, chunk }));
-  const message = {
-    id: randomUUID(),
-    role: 'assistant',
-    content: [{ type: 'text', text }],
-    source: { kind: 'model', provider: 'longtask-guard', model: 'longtask-guard' },
-  };
-  return { message, stream: chunks };
-}
-
 export function apply(ctx, config = {}) {
   const state = loadState(config);
   let lastArchiveMessageCount = 0;
@@ -437,56 +439,97 @@ export function apply(ctx, config = {}) {
     /* 无 effect 时忽略 */
   }
 
-  // ---- 2. 退化兜底：reasoning 落盘 + 空正文补发 ----
-  const pendingBySession = new Map();
+  // ---- 2. 退化兜底：reasoning 落盘 + 待注入摘要 ----
+  // 判定放在 assistant/message 事件里，按「会话 + 回合」累计正文与 reasoning；
+  // 写入会话是禁止的（见文件头），所以这里只归档并登记待注入摘要。
+  // 按「会话 + 回合」累计：正文长度决定是否退化，reasoning 原文用于归档。
+  // 判定必须看整轮——带 tool-call 的中间 step 正文天然为空，那不代表本轮没有可见输出。
+  const turnStats = new Map();
+  // 待注入摘要：会话 id → { turn, file, text, chars, at }。
+  // 救援的那一轮不可能再写进会话（原因见文件头），留到下一次 pre-step 注入请求。
+  // 直接引用 state 上的对象，顺带拿到跨重启的持久化。
+  const pendingInject = state.pendingInject;
 
-  function pendingFor(session) {
-    const key = sessionIdOf(session);
-    let bucket = pendingBySession.get(key);
-    if (!bucket) {
-      bucket = [];
-      pendingBySession.set(key, bucket);
+  function injectEnabled() {
+    return state.enabled && state.injectNextStep !== false;
+  }
+
+  function turnKey(session, turn) {
+    return `${sessionIdOf(session)}|${Number(turn)}`;
+  }
+
+  function statsFor(session, turn) {
+    const key = turnKey(session, turn);
+    let stats = turnStats.get(key);
+    if (!stats) {
+      stats = { textChars: 0, parts: [] };
+      turnStats.set(key, stats);
     }
-    return bucket;
+    return stats;
   }
 
   function onSessionEvent(session, event) {
     if (!state.enabled || !state.captureReasoning) return;
     const type = event && event.type;
     const data = (event && event.data) || {};
-    if (type === 'assistant/message') {
-      const { text, reasoning, toolCalls } = splitAssistant(data.message);
-      if (reasoning.length >= state.minReasoningChars && text.trim().length < state.minTextChars) {
-        pendingFor(session).push({
-          turn: Number(data.turn),
-          step: Number(data.step),
-          reasoning,
-          text,
-          toolCalls,
-        });
-      }
+    const id = sessionIdOf(session);
+
+    if (type === 'turn/end') {
+      turnStats.delete(turnKey(session, data.turn));
       return;
     }
-    if (type !== 'turn/end') return;
-    const items = pendingFor(session).splice(0, pendingBySession.get(sessionIdOf(session)).length);
-    if (items.length === 0) return;
-    // 只有「整轮都没有可见正文」才是真正的退化回合。模型直接发 tool-call 的 step
-    // 本来正文就为空，会被上面按 step 收进来，但整轮是有正常输出的——归档它们是噪音。
-    const visible = items.reduce((sum, it) => sum + it.text.trim().length, 0);
-    if (visible >= state.minTextChars) return;
-    void rescue(session, items);
+    if (type !== 'assistant/message') return;
+
+    const source = (data.message && data.message.source) || {};
+    // 插件自己补发的那条 assistant 消息不是模型的输出，不能参与统计，否则会自激。
+    if (source.provider === 'longtask-guard') return;
+
+    const { text, reasoning, toolCalls } = splitAssistant(data.message);
+    const turn = Number(data.turn);
+    const step = Number(data.step);
+    const stats = statsFor(session, turn);
+    stats.textChars += text.trim().length;
+    if (reasoning.length > 0) stats.parts.push({ turn, step, reasoning });
+
+    // 带 tool-call 的 step 后面必然还有 step，正文要算进同一轮的总量后再判，
+    // 所以只有「回合最后一步」（没有 tool-call）才可能触发救援。
+    if (toolCalls > 0) return;
+    const turnReasoning = stats.parts.reduce((sum, part) => sum + part.reasoning.length, 0);
+    if (stats.textChars >= state.minTextChars) return;
+    if (turnReasoning < state.minReasoningChars) return;
+    void rescue(session, { turn, step, cursor: { turn, step }, parts: stats.parts.slice(), chars: turnReasoning });
   }
 
-  async function rescue(session, items) {
+  /** 一轮的 reasoning 可能几十万字符，归档只取尾部：结论总在最后。 */
+  function pickTail(parts, limit) {
+    const kept = [];
+    let used = 0;
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+      const part = parts[i];
+      const remaining = limit - used;
+      if (remaining <= 0) break;
+      if (part.reasoning.length <= remaining) {
+        kept.unshift(part);
+        used += part.reasoning.length;
+      } else {
+        kept.unshift({ turn: part.turn, step: part.step, reasoning: part.reasoning.slice(part.reasoning.length - remaining) });
+        used = limit;
+        break;
+      }
+    }
+    return kept;
+  }
+
+  async function rescue(session, report) {
     const id = sessionIdOf(session);
     const root = sessionCwd(ctx, session);
     const dir = path.isAbsolute(state.reasoningDir)
       ? state.reasoningDir
       : path.join(root, state.reasoningDir);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const firstTurn = Number.isFinite(items[0].turn) ? items[0].turn : 0;
-    const file = path.join(dir, `turn-${firstTurn}-${stamp}.md`);
-    const totalChars = items.reduce((a, it) => a + it.reasoning.length, 0);
+    const file = path.join(dir, `turn-${report.turn}-${stamp}.md`);
+    const totalChars = report.chars;
+    const parts = pickTail(report.parts, 12000);
     try {
       fs.mkdirSync(dir, { recursive: true });
       const header = [
@@ -494,11 +537,11 @@ export function apply(ctx, config = {}) {
         ``,
         `- 会话：${id}`,
         `- 时间：${new Date().toISOString()}`,
-        `- 回合：${items.map((it) => `t${it.turn}/s${it.step}`).join(', ')}`,
+        `- 回合：t${report.turn}`,
         `- 说明：本轮正文为空，以下内容原本只写在 reasoning 里。`,
         ``,
       ].join('\n');
-      const body = items
+      const body = parts
         .map((it) => `## t${it.turn} / s${it.step}（${it.reasoning.length} 字符）\n\n${it.reasoning}\n`)
         .join('\n---\n\n');
       fs.writeFileSync(file, header + body, 'utf8');
@@ -507,44 +550,48 @@ export function apply(ctx, config = {}) {
     }
 
     state.stats.rescued += 1;
-    state.stats.lastRescue = { at: new Date().toISOString(), file, turns: items.length, chars: totalChars };
+    state.stats.lastRescue = { at: new Date().toISOString(), file, turns: parts.length, chars: totalChars };
     saveState(state);
 
-    if (!state.appendSummary) return;
-    const excerpt = items
+    // 摘要不写进会话：turn/end 之后任何 surface 事件都会被 requireStep() 拒绝，
+    // 会话会因此加载失败（2026-11-28 实测写坏三个会话）。改为登记到待注入表，
+    // 下一次 agent/pre-step 时作为上下文消息注入请求，让模型接着这份分析走。
+    if (!injectEnabled()) return;
+    const excerpt = parts
       .map((it) => escapeSummary(it.reasoning))
       .join('\n\n')
       .slice(0, state.summaryExcerptChars);
     const note = [
-      `⚠️ 上一轮正文为空，分析只写在了 reasoning 里（共 ${totalChars} 字符），已归档到：`,
-      file,
+      `[longtask-guard] 上一轮（t${report.turn}）你只输出了 reasoning，正文为空（reasoning 共 ${totalChars} 字符）。`,
+      `原始分析已归档到：${file}`,
       ``,
-      `—— 以下是这段分析的原文摘录（截取前 ${Math.min(state.summaryExcerptChars, totalChars)} 字符）——`,
+      `—— 以下是那段分析的原文摘录（前 ${Math.min(state.summaryExcerptChars, totalChars)} 字符）——`,
       ``,
       excerpt,
       ``,
-      `（完整内容读上面那个文件；如果你要的是正文结论，直接回复「继续」即可从这份分析接着往下走。）`,
+      `—— 摘录结束。若用户要的正是这份分析的结论，直接据此继续作答，不要复述摘录本身。`,
     ].join('\n');
-    // 本函数由 session/event 监听器同步调用，此刻正处于宿主 turn/end 那次 append 的
-    // publication 区间（SessionEntry.appending === true）。同步再 append 会命中
-    // dsh-session publicationEntry() 的 reenter 检查并抛
-    // 'session append cannot reenter while another append is being published'。
-    // 推迟一个宏任务，让 commit() 的 finally 先复位 appending。
-    await new Promise((resolve) => setImmediate(resolve));
-    try {
-      if (!session || typeof session.append !== 'function') throw new Error('session.append 不可用');
-      const payload = buildAppendPayload(note);
-      const turn = Number.isFinite(items[0].turn) ? items[0].turn : 0;
-      const step = Number.isFinite(items[0].step) ? items[0].step : 1;
-      session.append('assistant/message', { turn, step, ...payload }, { surfaceOp: 'append' });
-      state.stats.lastRescue = { ...state.stats.lastRescue, appended: true };
-    } catch (error) {
-      state.stats.lastRescue = {
-        ...state.stats.lastRescue,
-        appended: false,
-        appendError: String((error && error.message) || error),
-      };
+    pendingInject[id] = {
+      turn: report.turn,
+      file,
+      text: note,
+      chars: totalChars,
+      at: new Date().toISOString(),
+    };
+    // 只保留最近 5 个会话的待注入项，避免状态文件无限增长。
+    const keys = Object.keys(pendingInject);
+    if (keys.length > 5) {
+      keys
+        .sort((a, b) => String(pendingInject[a].at || '').localeCompare(String(pendingInject[b].at || '')))
+        .slice(0, keys.length - 5)
+        .forEach((key) => delete pendingInject[key]);
     }
+    state.stats.lastRescue = {
+      ...state.stats.lastRescue,
+      pendingInject: true,
+      injected: false,
+      appendError: undefined,
+    };
     saveState(state);
   }
 
@@ -560,6 +607,44 @@ export function apply(ctx, config = {}) {
     );
   } catch {
     /* 无 session/event 时只保留上下文外化 */
+  }
+
+  // ---- 3. 下一轮注入：把待救援摘要作为上下文消息塞进请求 ----
+  // 这是插件唯一合法的「补充内容」通道：不写会话事件，只改这一轮要发给模型的消息数组。
+  // 注入一次即消费，避免每轮重复占据上下文。
+  try {
+    ctx.effect(() =>
+      ctx.on(
+        'agent/pre-step',
+        async ({ agent, signal }, next) => {
+          const decision = await next();
+          if (!decision || decision.kind === 'reject') return decision;
+          if (!injectEnabled() || (signal && signal.aborted)) return decision;
+          const session = agent && agent.session;
+          const sessionId = session ? sessionIdOf(session) : undefined;
+          const item = sessionId ? pendingInject[sessionId] : undefined;
+          if (!item) return decision;
+          delete pendingInject[sessionId];
+          state.stats.lastRescue = {
+            ...(state.stats.lastRescue || {}),
+            injected: true,
+            injectedAt: new Date().toISOString(),
+            injectedInto: sessionId,
+          };
+          saveState(state);
+          const message = {
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: item.text }],
+            source: { kind: name },
+          };
+          return { ...decision, messages: [...decision.messages, message] };
+        },
+        { global: true },
+      ),
+    );
+  } catch {
+    /* 无 agent/pre-step 时只保留归档与状态查询 */
   }
 
   const ok = (text) => String(text);
@@ -594,15 +679,17 @@ export function apply(ctx, config = {}) {
       }
       if (state.stats.lastRescue) {
         const rescueState =
-          state.stats.lastRescue.appended === true
-            ? '成功'
-            : state.stats.lastRescue.appendError
-              ? `失败（${state.stats.lastRescue.appendError}）`
-              : '未记录（旧版本）';
+          state.stats.lastRescue.injected === true
+            ? '已注入下一轮请求'
+            : state.stats.lastRescue.pendingInject === true
+              ? '待注入（下一次 pre-step 生效）'
+              : state.stats.lastRescue.appendError
+                ? `失败（${state.stats.lastRescue.appendError}）`
+                : '未记录（旧版本）';
         lines.push(
           `最近一次救援：${state.stats.lastRescue.at} 回合 ${state.stats.lastRescue.turns} 个，${state.stats.lastRescue.chars} 字符`,
           `救援文件：${state.stats.lastRescue.file}`,
-          `补发状态：${rescueState}`,
+          `注入状态：${rescueState}`,
         );
       }
       return ok(lines.join('\n'));
